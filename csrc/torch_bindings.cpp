@@ -2,6 +2,7 @@
 #include "cuda_utils.h"
 #include "ops.h"
 #include "core/registration.h"
+#include "quantization/w4a4_flatquant/w4a4_flatquant_kernel.h"
 
 #include <torch/library.h>
 #include <torch/version.h>
@@ -649,6 +650,28 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "CUBLAS_M_THRESHOLD, bool has_zp, bool n32k16_reorder) -> Tensor");
   //  conditionally compiled so impl in source file
 #endif
+
+  // W4A4 FlatQuant quantization ops  
+  ops.def(
+      "w4a4_flatquant_transform_and_quantize(Tensor input, "
+      "Tensor left_trans, Tensor right_trans, "
+      "float clip_ratio, bool output_dequant=False) -> (Tensor, Tensor, Tensor)");
+  ops.impl("w4a4_flatquant_transform_and_quantize", torch::kCUDA, 
+           &w4a4_flatquant_transform_and_quantize);
+           
+  ops.def(
+      "kronecker_transform(Tensor input, "
+      "Tensor left_trans, Tensor right_trans) -> Tensor");
+  ops.impl("kronecker_transform", torch::kCUDA, &kronecker_transform);
+  
+  ops.def(
+      "dynamic_int4_quantize(Tensor input, float clip_ratio) -> (Tensor, Tensor)");
+  ops.impl("dynamic_int4_quantize", torch::kCUDA, &dynamic_int4_quantize);
+  
+  ops.def(
+      "int4_dequantize(Tensor quantized, Tensor scales, "
+      "ScalarType target_dtype) -> Tensor");
+  ops.impl("int4_dequantize", torch::kCUDA, &int4_dequantize);
 }
 
 TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {

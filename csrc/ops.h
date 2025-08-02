@@ -355,6 +355,17 @@ std::tuple<int64_t, torch::Tensor> allocate_shared_buffer_and_handle(
 int64_t open_mem_handle(torch::Tensor& mem_handle);
 void free_shared_buffer(int64_t buffer);
 
+// W4A4 FlatQuant quantization ops
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> w4a4_flatquant_transform_and_quantize(
+    torch::Tensor input, torch::Tensor left_trans, torch::Tensor right_trans,
+    double clip_ratio, bool output_dequant = false);
+torch::Tensor kronecker_transform(torch::Tensor input, torch::Tensor left_trans,
+                                  torch::Tensor right_trans);
+std::tuple<torch::Tensor, torch::Tensor> dynamic_int4_quantize(
+    torch::Tensor input, double clip_ratio);
+torch::Tensor int4_dequantize(torch::Tensor quantized, torch::Tensor scales,
+                              torch::ScalarType target_dtype);
+
 #ifdef USE_ROCM
 fptr_t init_custom_qr(int64_t rank, int64_t world_size,
                       std::optional<int64_t> qr_max_size = std::nullopt);
