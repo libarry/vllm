@@ -2148,6 +2148,10 @@ class Scheduler(SchedulerInterface):
                     )
             finished_req_ids.clear()
 
+        spec_decoding_stats = self._observe_confidence_delta(
+            spec_decoding_stats, model_runner_output
+        )
+
         if (
             stats := self.make_stats(
                 spec_decoding_stats,
@@ -2164,6 +2168,21 @@ class Scheduler(SchedulerInterface):
             eco.scheduler_stats = stats
 
         return engine_core_outputs
+
+    def _observe_confidence_delta(
+        self,
+        spec_decoding_stats: SpecDecodingStats | None,
+        model_runner_output: ModelRunnerOutput,
+    ) -> SpecDecodingStats | None:
+        if not self.log_stats:
+            return spec_decoding_stats
+        delta = getattr(model_runner_output, "confidence_delta", None)
+        if delta is None:
+            return spec_decoding_stats
+        if spec_decoding_stats is None:
+            spec_decoding_stats = SpecDecodingStats.new(self.num_spec_tokens)
+        spec_decoding_stats.observe_confidence(delta)
+        return spec_decoding_stats
 
     @staticmethod
     def _is_blocked_waiting_status(status: RequestStatus) -> bool:

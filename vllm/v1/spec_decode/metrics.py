@@ -15,6 +15,21 @@ logger = init_logger(__name__)
 
 
 @dataclass
+class SpecConfidenceDelta:
+    """Per-step paired confidence-head predictions vs conditional labels.
+
+    The head predicts P(accept i | reached i). Counts only include reached
+    slots (accepted prefix plus the first rejection). Means are ``sum / count``.
+    """
+
+    pred_sum_per_pos: list[float]
+    emp_sum_per_pos: list[float]
+    count_per_pos: list[int]
+    brier_sum: float = 0.0
+    abs_sum: float = 0.0
+
+
+@dataclass
 class SpecDecodingStats:
     """Per-step iteration decoding stats from scheduler.
 
@@ -29,6 +44,11 @@ class SpecDecodingStats:
     num_accepted_tokens: int = 0
     num_accepted_tokens_per_pos: list[int] = field(default_factory=list)
     num_draft_tokens_per_pos: list[int] = field(default_factory=list)
+    confidence_pred_sum_per_pos: list[float] = field(default_factory=list)
+    confidence_emp_sum_per_pos: list[float] = field(default_factory=list)
+    confidence_count_per_pos: list[int] = field(default_factory=list)
+    confidence_brier_sum: float = 0.0
+    confidence_abs_sum: float = 0.0
 
     @classmethod
     def new(cls, num_spec_tokens: int) -> "SpecDecodingStats":
@@ -36,6 +56,9 @@ class SpecDecodingStats:
             num_spec_tokens=num_spec_tokens,
             num_accepted_tokens_per_pos=[0] * num_spec_tokens,
             num_draft_tokens_per_pos=[0] * num_spec_tokens,
+            confidence_pred_sum_per_pos=[0.0] * num_spec_tokens,
+            confidence_emp_sum_per_pos=[0.0] * num_spec_tokens,
+            confidence_count_per_pos=[0] * num_spec_tokens,
         )
 
     def observe_draft(self, num_draft_tokens: int, num_accepted_tokens: int):
@@ -47,6 +70,19 @@ class SpecDecodingStats:
             self.num_accepted_tokens_per_pos[i] += 1
         for i in range(num_draft_tokens):
             self.num_draft_tokens_per_pos[i] += 1
+
+    def observe_confidence(self, delta: SpecConfidenceDelta) -> None:
+        n = min(self.num_spec_tokens, len(delta.count_per_pos))
+        if not self.confidence_count_per_pos:
+            self.confidence_pred_sum_per_pos = [0.0] * self.num_spec_tokens
+            self.confidence_emp_sum_per_pos = [0.0] * self.num_spec_tokens
+            self.confidence_count_per_pos = [0] * self.num_spec_tokens
+        for i in range(n):
+            self.confidence_pred_sum_per_pos[i] += delta.pred_sum_per_pos[i]
+            self.confidence_emp_sum_per_pos[i] += delta.emp_sum_per_pos[i]
+            self.confidence_count_per_pos[i] += delta.count_per_pos[i]
+        self.confidence_brier_sum += delta.brier_sum
+        self.confidence_abs_sum += delta.abs_sum
 
 
 class SpecDecodingLogging:
@@ -209,6 +245,7 @@ class SpecDecodingProm:
         # not apply, so it is omitted.
         self.is_diffusion = is_diffusion
         self.spec_decoding_enabled = speculative_config is not None or is_diffusion
+        self._has_confidence_metrics = False
         if not self.spec_decoding_enabled:
             return
 
@@ -262,6 +299,133 @@ class SpecDecodingProm:
                 ]
                 for idx, lv in per_engine_labelvalues.items()
             }
+            self._init_confidence_metrics(
+                labelnames, per_engine_labelvalues, num_spec_tokens
+            )
+            self._has_confidence_metrics = True
+
+    def _init_confidence_metrics(
+        self,
+        labelnames: list[str],
+        per_engine_labelvalues: dict[int, list[object]],
+        num_spec_tokens: int,
+    ) -> None:
+        pos_labelnames = labelnames + ["position"]
+        pred_sum = self._counter_cls(
+            name="vllm:spec_decode_confidence_pred_sum_per_pos",
+            documentation="Sum of draft confidence-head predictions per position.",
+            labelnames=pos_labelnames,
+        )
+        emp_sum = self._counter_cls(
+            name="vllm:spec_decode_confidence_emp_sum_per_pos",
+            documentation=(
+                "Sum of conditional accept labels per reached position "
+                "(P(accept i | reached i))."
+            ),
+            labelnames=pos_labelnames,
+        )
+        count = self._counter_cls(
+            name="vllm:spec_decode_confidence_count_per_pos",
+            documentation=(
+                "Number of reached (conditional) confidence samples per position."
+            ),
+            labelnames=pos_labelnames,
+        )
+        self.counter_confidence_pred_sum_per_pos = {
+            idx: [pred_sum.labels(*lv, str(pos)) for pos in range(num_spec_tokens)]
+            for idx, lv in per_engine_labelvalues.items()
+        }
+        self.counter_confidence_emp_sum_per_pos = {
+            idx: [emp_sum.labels(*lv, str(pos)) for pos in range(num_spec_tokens)]
+            for idx, lv in per_engine_labelvalues.items()
+        }
+        self.counter_confidence_count_per_pos = {
+            idx: [count.labels(*lv, str(pos)) for pos in range(num_spec_tokens)]
+            for idx, lv in per_engine_labelvalues.items()
+        }
+        self.counter_confidence_brier_sum = create_metric_per_engine(
+            self._counter_cls(
+                name="vllm:spec_decode_confidence_brier_sum",
+                documentation="Sum of (pred - label)^2 over paired confidence samples.",
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self.counter_confidence_abs_sum = create_metric_per_engine(
+            self._counter_cls(
+                name="vllm:spec_decode_confidence_abs_sum",
+                documentation="Sum of |pred - label| over paired confidence samples.",
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        pred_mean = prometheus_client.Gauge(
+            name="vllm:spec_decode_confidence_pred_mean_per_pos",
+            documentation="Lifetime mean predicted acceptance rate per position.",
+            labelnames=pos_labelnames,
+        )
+        emp_mean = prometheus_client.Gauge(
+            name="vllm:spec_decode_confidence_emp_mean_per_pos",
+            documentation=(
+                "Lifetime mean conditional empirical acceptance rate per position "
+                "(P(accept i | reached i))."
+            ),
+            labelnames=pos_labelnames,
+        )
+        self.gauge_confidence_pred_mean_per_pos = {
+            idx: [pred_mean.labels(*lv, str(pos)) for pos in range(num_spec_tokens)]
+            for idx, lv in per_engine_labelvalues.items()
+        }
+        self.gauge_confidence_emp_mean_per_pos = {
+            idx: [emp_mean.labels(*lv, str(pos)) for pos in range(num_spec_tokens)]
+            for idx, lv in per_engine_labelvalues.items()
+        }
+        self.gauge_confidence_pred_mean = create_metric_per_engine(
+            prometheus_client.Gauge(
+                name="vllm:spec_decode_confidence_pred_mean",
+                documentation="Lifetime mean predicted acceptance rate across positions.",
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self.gauge_confidence_emp_mean = create_metric_per_engine(
+            prometheus_client.Gauge(
+                name="vllm:spec_decode_confidence_emp_mean",
+                documentation=(
+                    "Lifetime mean conditional empirical acceptance rate "
+                    "(P(accept | reached))."
+                ),
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self.gauge_confidence_mae = create_metric_per_engine(
+            prometheus_client.Gauge(
+                name="vllm:spec_decode_confidence_mae",
+                documentation="Lifetime mean |pred - label| (MAE) of the confidence head.",
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self.gauge_confidence_brier = create_metric_per_engine(
+            prometheus_client.Gauge(
+                name="vllm:spec_decode_confidence_brier",
+                documentation="Lifetime Brier score of the confidence head.",
+                labelnames=labelnames,
+            ),
+            per_engine_labelvalues,
+        )
+        self._conf_pred_acc = {
+            idx: [0.0] * num_spec_tokens for idx in per_engine_labelvalues
+        }
+        self._conf_emp_acc = {
+            idx: [0.0] * num_spec_tokens for idx in per_engine_labelvalues
+        }
+        self._conf_count_acc = {
+            idx: [0] * num_spec_tokens for idx in per_engine_labelvalues
+        }
+        self._conf_brier_acc = dict.fromkeys(per_engine_labelvalues, 0.0)
+        self._conf_abs_acc = dict.fromkeys(per_engine_labelvalues, 0.0)
 
     def observe(self, spec_decoding_stats: SpecDecodingStats, engine_idx: int = 0):
         if not self.spec_decoding_enabled:
@@ -279,3 +443,58 @@ class SpecDecodingProm:
             self.counter_spec_decode_num_accepted_tokens_per_pos.get(engine_idx, [])
         ):
             counter.inc(spec_decoding_stats.num_accepted_tokens_per_pos[pos])
+        if self._has_confidence_metrics:
+            self._observe_confidence(spec_decoding_stats, engine_idx)
+
+    def _observe_confidence(
+        self, spec_decoding_stats: SpecDecodingStats, engine_idx: int
+    ) -> None:
+        counts = spec_decoding_stats.confidence_count_per_pos
+        if not counts or not any(counts):
+            return
+        pred_counters = self.counter_confidence_pred_sum_per_pos.get(engine_idx, [])
+        emp_counters = self.counter_confidence_emp_sum_per_pos.get(engine_idx, [])
+        count_counters = self.counter_confidence_count_per_pos.get(engine_idx, [])
+        for pos, n in enumerate(counts):
+            if n <= 0:
+                continue
+            pred_counters[pos].inc(spec_decoding_stats.confidence_pred_sum_per_pos[pos])
+            emp_counters[pos].inc(spec_decoding_stats.confidence_emp_sum_per_pos[pos])
+            count_counters[pos].inc(n)
+            self._conf_pred_acc[engine_idx][pos] += (
+                spec_decoding_stats.confidence_pred_sum_per_pos[pos]
+            )
+            self._conf_emp_acc[engine_idx][pos] += (
+                spec_decoding_stats.confidence_emp_sum_per_pos[pos]
+            )
+            self._conf_count_acc[engine_idx][pos] += n
+            pred_n = self._conf_count_acc[engine_idx][pos]
+            self.gauge_confidence_pred_mean_per_pos[engine_idx][pos].set(
+                self._conf_pred_acc[engine_idx][pos] / pred_n
+            )
+            self.gauge_confidence_emp_mean_per_pos[engine_idx][pos].set(
+                self._conf_emp_acc[engine_idx][pos] / pred_n
+            )
+        self.counter_confidence_brier_sum[engine_idx].inc(
+            spec_decoding_stats.confidence_brier_sum
+        )
+        self.counter_confidence_abs_sum[engine_idx].inc(
+            spec_decoding_stats.confidence_abs_sum
+        )
+        self._conf_brier_acc[engine_idx] += spec_decoding_stats.confidence_brier_sum
+        self._conf_abs_acc[engine_idx] += spec_decoding_stats.confidence_abs_sum
+        total_n = sum(self._conf_count_acc[engine_idx])
+        if total_n <= 0:
+            return
+        self.gauge_confidence_pred_mean[engine_idx].set(
+            sum(self._conf_pred_acc[engine_idx]) / total_n
+        )
+        self.gauge_confidence_emp_mean[engine_idx].set(
+            sum(self._conf_emp_acc[engine_idx]) / total_n
+        )
+        self.gauge_confidence_mae[engine_idx].set(
+            self._conf_abs_acc[engine_idx] / total_n
+        )
+        self.gauge_confidence_brier[engine_idx].set(
+            self._conf_brier_acc[engine_idx] / total_n
+        )
